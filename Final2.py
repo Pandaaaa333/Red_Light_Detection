@@ -7,6 +7,11 @@ import numpy as np
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Tuple, Dict, List
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import threading
+from tkinter import ttk  # For scrollbar support
+from PIL import Image, ImageTk
 
 try:
     from ultralytics import YOLO
@@ -14,8 +19,8 @@ except Exception as e:
     raise RuntimeError("Missing ultralytics. Install with: pip install ultralytics") from e
 
 CONFIG = {
-    "yolo_weights": "D:\\Hocmay\\yolo_results_2\\arrow_detection\\weights\\best.pt",
-    "yolo_weights1": "D:\\Hocmay\\yolo_results_3\\arrow_detection\\weights\\best.pt",
+    "yolo_weights": "F:\\AI\\Hoc_May\\yolo_results_2\\arrow_detection\\weights\\best.pt",
+    "yolo_weights1": "F:\\AI\\Hoc_May\\yolo_results_3\\arrow_detection\\weights\\best.pt",
     "vehicle_classes": ["oto", "xemay"],
     "left_light_green_names": ["dentrai_xanh"],
     "left_light_red_names": ["dentrai_do"],
@@ -211,7 +216,7 @@ class DetectorTracker:
                             tid = int(b.id[0]) if hasattr(b.id, "__len__") else int(b.id)
                         except Exception:
                             tid = None
-                    class_name = names_map.get(cls_idx, str(cls_idx)).lower()
+                    class_name = names_map.get(cls_idx, str(clsIdx)).lower()
                     outs.append({
                         "track_id": tid,
                         "class_name": class_name,
@@ -428,34 +433,17 @@ class RuleEngine:
         if self.cfg["log_once_per_track"] and ts.violation_logged:
             return None
         ts.violation_logged = True
-        x1, y1, x2, y2 = det["bbox"]
-        w = x2 - x1
-        h = y2 - y1
-        margin = self.cfg["snapshot_margin"]
-        x1m = max(0, int(x1 - w * margin))
-        y1m = max(0, int(y1 - h * margin))
-        x2m = min(frame.shape[1], int(x2 + w * margin))
-        y2m = min(frame.shape[0], int(y2 + h * margin))
-        crop = frame[y1m:y2m, x1m:x2m].copy() if frame is not None else None
         ts_record = {
             "track_id": ts.track_id,
             "frame_idx": frame_idx,
             "timestamp": time.time(),
             "reason": reason,
-            "bbox": [x1, y1, x2, y2],
-            "crop_bbox": [x1m, y1m, x2m, y2m],
+            "bbox": det["bbox"],
             "class_name": det["class_name"],
             "conf": det["conf"]
         }
-        if self.cfg["save_violation_images"] and crop is not None:
-            out_dir = os.path.join(self.cfg.get("output_dir", "./out"), "viol_images")
-            os.makedirs(out_dir, exist_ok=True)
-            fname = f"{self.cfg.get('violation_image_prefix','viol')}_t{ts.track_id}_f{frame_idx}.jpg"
-            fpath = os.path.join(out_dir, fname)
-            cv2.imwrite(fpath, crop)
-            ts_record["image_path"] = fpath
         if self.cfg.get("show_debug_prints"):
-            print(f"[VIOL] id={ts.track_id} frame={frame_idx} reason={reason} saved={ts_record.get('image_path')}")
+            print(f"[VIOL] id={ts.track_id} frame={frame_idx} reason={reason}")
         return ts_record
 
 # ---------------------------
@@ -558,7 +546,7 @@ def get_box_color_and_thickness(d, engine: RuleEngine):
     else:
         return light_color, 1
 
-def process_video(input_video: str, output_dir: str, cfg_override: dict = None):
+def process_video(input_video: str, output_dir: str, cfg_override: dict = None, on_violation=None):
     cfg = dict(CONFIG)
     if cfg_override:
         cfg.update(cfg_override)
@@ -616,6 +604,11 @@ def process_video(input_video: str, output_dir: str, cfg_override: dict = None):
         for v in (violations or []):
             if v:
                 violations_all.append(v)
+                if on_violation:
+                    try:
+                        on_violation(v)
+                    except Exception:
+                        pass
 
         vis = first_frame.copy()
         draw_polygon(vis, cfg["zone_polygon"], color=(0,255,255), thickness=2)
@@ -646,6 +639,11 @@ def process_video(input_video: str, output_dir: str, cfg_override: dict = None):
             for v in (violations or []):
                 if v:
                     violations_all.append(v)
+                    if on_violation:
+                        try:
+                            on_violation(v)
+                        except Exception:
+                            pass
 
             vis = frame.copy()
             draw_polygon(vis, cfg["zone_polygon"], color=(0,255,255), thickness=2)
@@ -718,17 +716,141 @@ def process_video(input_video: str, output_dir: str, cfg_override: dict = None):
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump([v for v in violations_all if v is not None], f, ensure_ascii=False, indent=2)
     print(f"Done. Violations saved: {out_json}")
-    return out_json
+    return violations_all
 
+class TrafficViolationApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Traffic Violation Detection")
+        self.root.geometry("600x400")  # Adjusted size since image display is removed
+        self.video_path = None
+        self.violations = []  # To store detected violations
+
+        # UI Elements
+        self.label = tk.Label(root, text="Traffic Violation Detection System", font=("Arial", 14))
+        self.label.pack(pady=10)
+
+        self.select_button = tk.Button(root, text="Select Video", command=self.select_video, width=20)
+        self.select_button.pack(pady=10)
+
+        self.process_button = tk.Button(root, text="Process Video", command=self.process_video, width=20, state=tk.DISABLED)
+        self.process_button.pack(pady=10)
+
+        self.status_label = tk.Label(root, text="Status: Waiting for input", font=("Arial", 10))
+        self.status_label.pack(pady=10)
+
+        # Frame for violations list
+        self.main_frame = tk.Frame(root)
+        self.main_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        # Listbox for violations
+        self.violations_label = tk.Label(self.main_frame, text="Detected Violations", font=("Arial", 12))
+        self.violations_label.pack(side=tk.LEFT, anchor="n", padx=10)
+
+        self.violations_listbox = tk.Listbox(self.main_frame, width=40, height=20)
+        self.violations_listbox.pack(side=tk.LEFT, fill=tk.Y, padx=10)
+
+        # Add a scrollbar to the listbox
+        self.scrollbar = ttk.Scrollbar(self.main_frame, orient=tk.VERTICAL, command=self.violations_listbox.yview)
+        self.scrollbar.pack(side=tk.LEFT, fill=tk.Y)
+        self.violations_listbox.config(yscrollcommand=self.scrollbar.set)
+
+    def select_video(self):
+        # Open file dialog to select a video file
+        file_path = filedialog.askopenfilename(
+            title="Select Video File",
+            filetypes=[("Video Files", "*.mp4 *.avi *.mov *.mkv")]
+        )
+        if file_path:
+            self.video_path = file_path
+            self.status_label.config(text=f"Selected Video: {file_path}")
+            self.process_button.config(state=tk.NORMAL)
+
+    def process_video(self):
+        if not self.video_path:
+            messagebox.showerror("Error", "No video file selected!")
+            return
+
+        # Disable the process button during processing
+        self.process_button.config(state=tk.DISABLED)
+        self.status_label.config(text="Processing video...")
+
+        # Clear the violations listbox
+        self.violations_listbox.delete(0, tk.END)
+        self.violations = []
+
+        # Run the video processing in a separate thread to keep the UI responsive
+        threading.Thread(target=self.run_model).start()
+
+    def _on_violation(self, viol: dict):
+        # This may be called from the processing thread; schedule update on main thread
+        try:
+            self.root.after(0, lambda: self._add_violation(viol))
+        except Exception:
+            # fallback: try direct add if after fails
+            try:
+                self._add_violation(viol)
+            except Exception:
+                pass
+
+    def _add_violation(self, viol: dict):
+        # Append to internal list and listbox
+        self.violations.append(viol)
+        summary = f"ID: {viol.get('track_id')}, Reason: {viol.get('reason')}"
+        self.violations_listbox.insert(tk.END, summary)
+        # Optional: auto-scroll to the latest entry
+        self.violations_listbox.yview_moveto(1.0)
+
+    def run_model(self):
+        try:
+            output_dir = "./output"
+            violations = process_video(
+                input_video=self.video_path,
+                output_dir=output_dir,
+                cfg_override={
+                    "yolo_weights": CONFIG["yolo_weights"],
+                    "yolo_weights1": CONFIG["yolo_weights1"],
+                },
+                on_violation=self._on_violation
+            )
+            # ensure any remaining violations are shown (in case some were missed)
+            if violations:
+                self.update_violations_list(violations)
+            self.status_label.config(text="Processing complete! Check the output folder.")
+            messagebox.showinfo("Success", "Video processing complete! Check the output folder.")
+        except Exception as e:
+            self.status_label.config(text="Error occurred during processing.")
+            messagebox.showerror("Error", f"An error occurred: {e}")
+        finally:
+            self.process_button.config(state=tk.NORMAL)
+
+    def update_violations_list(self, violations):
+        """Update the violations listbox with detected violations."""
+        self.violations = violations
+        for violation in violations:
+            summary = f"ID: {violation['track_id']}, Reason: {violation['reason']}"
+            self.violations_listbox.insert(tk.END, summary)
+
+# Remove the image saving functionality from the `_log_violation` method
+def _log_violation(self, ts: TrackState, det: dict, frame, frame_idx: int, reason: str):
+    if self.cfg["log_once_per_track"] and ts.violation_logged:
+        return None
+    ts.violation_logged = True
+    ts_record = {
+        "track_id": ts.track_id,
+        "frame_idx": frame_idx,
+        "timestamp": time.time(),
+        "reason": reason,
+        "bbox": det["bbox"],
+        "class_name": det["class_name"],
+        "conf": det["conf"]
+    }
+    if self.cfg.get("show_debug_prints"):
+        print(f"[VIOL] id={ts.track_id} frame={frame_idx} reason={reason}")
+    return ts_record
+
+# Main function to start the app
 if __name__ == "__main__":
-    input_video = r"D:\Hocmay\5.mp4"
-    output_dir = r".\output"
-
-    process_video(
-        input_video=input_video,
-        output_dir=output_dir,
-        cfg_override={
-            "yolo_weights": r"D:\\Hocmay\\yolo_results_2\\arrow_detection\\weights\\best.pt",
-            "yolo_weights1": r"D:\\Hocmay\\yolo_results_3\\arrow_detection\\weights\\best.pt",
-        }
-    )
+    root = tk.Tk()
+    app = TrafficViolationApp(root)
+    root.mainloop()
